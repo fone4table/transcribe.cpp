@@ -161,6 +161,8 @@ extern "C" {
         bool events;
         // mmap is supported for loading
         bool mmap_support;
+        // set_tensor_async from host memory can be ordered with the graph computation and can therefore be faster than a blocking write
+        bool fast_async_host_input;
     };
 
     // all the device properties
@@ -179,6 +181,9 @@ extern "C" {
         //   for PCI devices, this should be the lower-case PCI bus id formatted as "domain:bus:device.function" (e.g. "0000:c1:00.0")
         //   if the id is unknown, this should be NULL
         const char * device_id;
+        // device UUID (transcribe.cpp patch)
+        //   the 16 UUID bytes as lower-case "8-4-4-4-12" hex, or NULL if unknown; not guaranteed unique
+        const char * device_uuid;
         // device capabilities
         struct ggml_backend_dev_caps caps;
     };

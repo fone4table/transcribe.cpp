@@ -152,11 +152,34 @@ Bucket classify_tensor(const std::string & name, int64_t ne0) {
     if (name == "frontend.cmvn.shift" || name == "frontend.cmvn.scale") {
         return Bucket::Norm;
     }
+    // SAVA: the frontend DFT basis and the RoPE frequency table (exact fp32
+    // copies of the reference's), the Mamba-2 per-head scalars (ssm.a =
+    // -exp(A_log), ssm.d skip) and depthwise conv kernel, which
+    // ggml_ssm_scan / ggml_ssm_conv read as F32 only, and the 64-wide
+    // speech-probability embedding vector.
+    if (name == "frontend.dft_basis" || name == "rope.freqs" || ends_with(name, ".ssm.a") ||
+        ends_with(name, ".ssm.d") || ends_with(name, ".ssm.conv1d.weight") || ends_with(name, ".speech_embed.weight")) {
+        return Bucket::Norm;
+    }
+    // Smart Turn: the classifier head's LayerNorm scale (classifier.1 in
+    // the reference, so no "norm" in the name; its bias is caught by ".bias"
+    // above), read with GET_F32, and the two single-output projections that
+    // produce the pooling score and the logit (head.pool.2 [1, 256],
+    // head.cls.6 [1, 64]): one-row vectors, too small to gain from a quant.
+    if (name == "head.cls.1.weight" || name == "head.pool.2.weight" || name == "head.cls.6.weight") {
+        return Bucket::Norm;
+    }
     // SenseVoice: encoder prefix-token embedding (16 × d_input = 16×560)
     // looked up via ggml_get_rows for the [lid, event, emo, textnorm]
     // prepend. Loader requires F32; the table is ~35 KB total so
     // quantization saves nothing.
     if (name == "enc.embed.weight") {
+        return Bucket::Norm;
+    }
+    // GigaAM Multilingual-v2: language-slot embedding (num_slots x 128)
+    // looked up via ggml_get_rows to condition FiLM and late fusion. Loader
+    // requires F32; the table is 16 KB.
+    if (name == "lang.embed.weight") {
         return Bucket::Norm;
     }
     // SenseVoice: trailing LayerNorms after the encoder stack and after
@@ -352,9 +375,17 @@ ggml_type resolve_target_type(const Preset & preset, const std::string & name, i
                 // also uses "attn.o.weight" (decoder). All land in the same
                 // bump. Whisper additionally has self_attn / cross_attn
                 // out projections in the decoder under those exact names.
-                const bool is_attn_out = ends_with(name, "attn.linear_out.weight") ||
-                                         ends_with(name, "attn.out.weight") || ends_with(name, "attn.o.weight");
-                ggml_type  target      = is_attn_out ? preset.linear_attn_out : preset.linear_main;
+                const bool is_attn_out   = ends_with(name, "attn.linear_out.weight") ||
+                                           ends_with(name, "attn.out.weight") || ends_with(name, "attn.o.weight");
+                // gigaam Zapformer stage projections (enc.stages.<s>.proj /
+                // proj_out) take the same bump. The stage output is
+                // x + proj_out(-proj(x) + ...) with proj_out * proj ~= I, so
+                // the residual cancels; under Q4_K the product is ~10% off
+                // identity and the residual leaks (FLEURS en Q4_K_M 5.68% ->
+                // 5.23% with these 6 tensors at Q8_0, +2.75 MB).
+                const bool is_stage_proj = starts_with(name, "enc.stages.") && !contains(name, ".layers.") &&
+                                           (ends_with(name, ".proj.weight") || ends_with(name, ".proj_out.weight"));
+                ggml_type  target        = (is_attn_out || is_stage_proj) ? preset.linear_attn_out : preset.linear_main;
                 // Fall back when inner dim doesn't divide the chosen
                 // quant's block size. Same rule for both linear_main and
                 // linear_attn_out — without it, e.g. whisper-tiny's
